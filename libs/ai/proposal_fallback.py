@@ -89,6 +89,9 @@ def _extract_explicit_slots(
         return []
     if state.active_task == TaskName.NONE and requested_task == TaskName.PROVIDER_LOOKUP:
         return _extract_provider_lookup_slots(user_text)
+    if state.workflow_state == WorkflowState.SELECTING_PROVIDER:
+        selected = _select_provider(user_text, state)
+        return selected or _extract_selection_refinement_slots(user_text)
     if (
         task == TaskName.APPOINTMENT_REQUEST
         and "care_setting" not in state.slots
@@ -96,9 +99,6 @@ def _extract_explicit_slots(
         return _extract_provider_lookup_slots(user_text)
     if state.active_task == TaskName.NONE and requested_task != TaskName.NONE:
         return []
-    if state.workflow_state == WorkflowState.SELECTING_PROVIDER:
-        return _select_provider(user_text, state)
-
     expected = _next_missing_slot(state, task)
     if expected is None:
         return []
@@ -140,9 +140,13 @@ def _resolve_availability_slot(
     return _extract_value(user_text, "preferred_time")
 
 
-def _extract_provider_lookup_slots(user_text: str) -> list[ProposedSlot]:
+def _extract_provider_lookup_slots(
+    user_text: str,
+    *,
+    include_general_care: bool = False,
+) -> list[ProposedSlot]:
     normalized = " ".join(user_text.lower().split())
-    care_setting = canonical_care_setting(user_text)
+    care_setting = canonical_care_setting(user_text, include_general_care=include_general_care)
     if care_setting is None and "provider" in normalized:
         care_setting = "doctor"
     conjunction = r"\s*(?:,\s*)?(?:and|but|so|plus)\s+(?:i|we|please|want|wanna|need|would|looking|trying|hoping|just)\b"
@@ -254,6 +258,33 @@ def _select_provider(user_text: str, state: ConversationState) -> list[ProposedS
             confidence=0.96,
         ),
     ]
+
+
+def _extract_selection_refinement_slots(user_text: str) -> list[ProposedSlot]:
+    """Capture explicit search refinements when the user has not chosen an option."""
+
+    lookup_slots = _extract_provider_lookup_slots(user_text, include_general_care=True)
+    normalized = " ".join(user_text.lower().split())
+    reason_patterns = (
+        r"\b(?:get|have|book|schedule|need|want)\s+(?:a|an|the)?\s*"
+        r"(?P<value>[^?.!]*?(?:check[\s-]?up|consultation|visit|follow[\s-]?up))\b",
+        r"\blooking\s+for\s+(?:a|an|the)?\s*(?P<value>[^?.!]+)",
+        r"\b(?:for|about|regarding)\s+(?:a|an|the)?\s*(?P<value>[^?.!]+)",
+    )
+    for pattern in reason_patterns:
+        match = re.search(pattern, normalized, re.IGNORECASE)
+        if not match:
+            continue
+        value = match.group("value").strip(" ,.;:")
+        if value:
+            reason_slot = ProposedSlot(
+                name="appointment_reason",
+                value=value,
+                source=SlotSource.USER_EXPLICIT,
+                confidence=0.9,
+            )
+            return [*lookup_slots, reason_slot]
+    return lookup_slots
 
 
 def _extract_corrections(

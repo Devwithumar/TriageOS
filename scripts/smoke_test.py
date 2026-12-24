@@ -1716,6 +1716,22 @@ def test_provider_search_reliability(results: Results) -> None:
             results.fail("provider search reliability", "transient directory failure was cached")
             return
 
+        reason_directory = ProviderDirectory()
+        reason_directory._geocode = lambda location, deadline=None: (6.5, 3.4, location)
+        reason_calls: list[str | None] = []
+
+        def reason_search(**kwargs):
+            reason_calls.append(kwargs.get("reason"))
+            return []
+
+        reason_directory._search_nominatim_providers = reason_search
+        reason_directory._search_openstreetmap = lambda *args: []
+        reason_directory.search("doctor", "Lagos", reason="general check-up")
+        reason_directory.search("doctor", "Lagos", reason="routine consultation")
+        if reason_calls != ["general check-up", "routine consultation"]:
+            results.fail("provider search reliability", "refined search reused a stale reason cache entry")
+            return
+
         class FakeClient:
             def __init__(self, request_fn):
                 self.request_fn = request_fn
@@ -1838,6 +1854,63 @@ def test_provider_option_matching(results: Results) -> None:
             return
         if resolve_provider_reference("Yeah, I mean a doctor, somewhere close by.", options) is not None:
             results.fail("provider option matching", "vague care language auto-selected a provider")
+            return
+
+        refinement_proposal = build_recovery_proposal(
+            "I don't know the exact name, just somewhere I can get a general check-up.",
+            DomainConversationState(
+                session_id="provider-selection-refinement-extraction",
+                active_task=TaskName.APPOINTMENT_REQUEST,
+                workflow_state=WorkflowState.SELECTING_PROVIDER,
+                provider_options=options,
+            ),
+            "provider-selection-refinement-extraction-correlation",
+        )
+        refinement_slots = {slot.name: slot.value for slot in refinement_proposal.slots}
+        if refinement_slots != {
+            "care_setting": "doctor",
+            "appointment_reason": "general check-up",
+        }:
+            results.fail("provider option matching", f"refinement was not extracted: {refinement_slots}")
+            return
+
+        refinement_state = DomainConversationState(
+            session_id="provider-selection-refinement",
+            active_task=TaskName.APPOINTMENT_REQUEST,
+            workflow_state=WorkflowState.SELECTING_PROVIDER,
+            slots={
+                "care_setting": SlotRecord(
+                    value="doctor",
+                    source=SlotSource.USER_EXPLICIT,
+                    confidence=1,
+                    event_id="care-setting",
+                    captured_at=datetime.now(timezone.utc),
+                ),
+                "location": SlotRecord(
+                    value="Scarborough, Toronto",
+                    source=SlotSource.USER_EXPLICIT,
+                    confidence=1,
+                    event_id="location",
+                    captured_at=datetime.now(timezone.utc),
+                ),
+            },
+            provider_options=options,
+        )
+        refinement = build_recovery_proposal(
+            "I don't know the exact name, just somewhere I can get a general check-up.",
+            refinement_state,
+            "provider-selection-refinement-correlation",
+        )
+        working_state = refinement_state
+        for command in validate_proposal(refinement_state, refinement).commands:
+            event = command_to_event(working_state, command)
+            working_state = reduce_state(working_state, event)
+        if (
+            working_state.slots.get("appointment_reason").value != "general check-up"
+            or working_state.provider_options
+            or working_state.workflow_state != WorkflowState.COLLECTING_CONTEXT
+        ):
+            results.fail("provider option matching", "unresolved selection did not become a search refinement")
             return
 
         class OptionProposalSource:
@@ -2420,10 +2493,7 @@ async def test_invalid_event(results: Results) -> None:
         results.fail("invalid event handling", str(exc))
 
 
-async def main() -> int:
-    results = Results()
-    print("\nTriageOS Voice and Receptionist Smoke Tests\n" + "=" * 44)
-
+def _run_contract_tests(results: Results) -> None:
     test_domain_contracts(results)
     test_transition_table(results)
     test_tool_and_persistence_contracts(results)
@@ -2445,6 +2515,35 @@ async def main() -> int:
     test_provider_option_matching(results)
     test_workflow_contracts(results)
     test_factual_routing_boundaries(results)
+
+
+def run_offline_contracts() -> int:
+    results = Results()
+    print("\nTriageOS Offline Contract Tests\n" + "=" * 44, flush=True)
+    _run_contract_tests(results)
+    print("\n" + "=" * 32, flush=True)
+    print(
+        f"Passed: {len(results.passed)}  Failed: {len(results.failed)}  Warnings: {len(results.warnings)}",
+        flush=True,
+    )
+    if results.failed:
+        print("\nFailures:", flush=True)
+        for item in results.failed:
+            print(f"  - {item}", flush=True)
+    return 1 if results.failed else 0
+
+
+async def main() -> int:
+    offline = "--offline" in sys.argv or os.getenv("TRIAGEOS_TEST_MODE", "").lower() == "offline"
+    if offline:
+        return run_offline_contracts()
+
+    results = Results()
+    mode = "Voice and Receptionist Smoke Tests"
+    print(f"\nTriageOS {mode}\n" + "=" * 44)
+
+    _run_contract_tests(results)
+
     await test_health(results)
     await test_web_client(results)
     await test_conversation_turn(results)
@@ -2476,4 +2575,6 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
+    if "--offline" in sys.argv or os.getenv("TRIAGEOS_TEST_MODE", "").lower() == "offline":
+        raise SystemExit(run_offline_contracts())
     raise SystemExit(asyncio.run(main()))

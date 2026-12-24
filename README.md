@@ -80,6 +80,15 @@ $env:TRIAGEOS_WS_BASE = "ws://localhost:8000"
 python scripts/smoke_test.py
 ```
 
+For CI or local validation without starting services or contacting Groq, OpenStreetMap, Google Calendar, or other external providers, run the deterministic offline contract suite:
+
+```powershell
+$env:PYTHONPATH = (Get-Location).Path
+python scripts/smoke_test.py --offline
+```
+
+GitHub Actions runs this offline suite on pushes and pull requests. The full command remains available for live integration checks when the local services and external dependencies are intentionally configured.
+
 Firefox uses the MediaRecorder fallback. To turn recorded audio into text, set `STT_PROVIDER=deepgram` and add `DEEPGRAM_API_KEY` to `.env`. Chromium browsers continue using browser SpeechRecognition without this setting.
 
 Structured LLM proposals use bounded retries for transient rate-limit and server failures, then fall back to the local deterministic proposal path. Tune `LLM_MAX_ATTEMPTS`, `LLM_RETRY_BACKOFF_SECONDS`, and `LLM_MAX_RETRY_AFTER_SECONDS` in `.env`; keep the retry cap small for interactive voice latency.

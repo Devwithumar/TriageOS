@@ -78,7 +78,7 @@ class ProviderDirectory:
         self._logger = logging.getLogger(__name__)
         self._config = self._load_config()
         self._provider = os.getenv("PROVIDER_DIRECTORY_PROVIDER", "osm").strip().lower()
-        self._cache: dict[tuple[str, str], tuple[float, ProviderSearchResult]] = {}
+        self._cache: dict[tuple[str, ...], tuple[float, ProviderSearchResult]] = {}
         self._circuits: dict[str, _CircuitState] = {}
         self._http_client_factory = httpx.Client
         self._lock = threading.Lock()
@@ -128,7 +128,11 @@ class ProviderDirectory:
                 error_code="misconfigured",
             )
         profile_name, profile = self._resolve_profile(care_setting)
-        cache_key = (profile_name, " ".join(location.lower().split()))
+        cache_key = (
+            profile_name,
+            " ".join(location.lower().split()),
+            " ".join((reason or "").lower().split()),
+        )
         cached = self._cache.get(cache_key)
         if cached and time.monotonic() - cached[0] < self._cache_ttl_seconds:
             return cached[1]
@@ -145,6 +149,7 @@ class ProviderDirectory:
                     location=location,
                     profile_name=profile_name,
                     profile=profile,
+                    reason=reason,
                     origin_latitude=latitude,
                     origin_longitude=longitude,
                     deadline=deadline,
@@ -288,6 +293,7 @@ class ProviderDirectory:
         location: str,
         profile_name: str,
         profile: dict[str, Any],
+        reason: str | None,
         origin_latitude: float,
         origin_longitude: float,
         deadline: float | None = None,

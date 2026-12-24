@@ -258,7 +258,7 @@ def extract_topic(text: str) -> str | None:
     return " ".join(meaningful[:4]) or None
 
 
-def canonical_care_setting(text: str) -> str | None:
+def canonical_care_setting(text: str, *, include_general_care: bool = False) -> str | None:
     """Map informal care references to a directory-compatible category."""
 
     normalized = " ".join(text.lower().split())
@@ -285,6 +285,17 @@ def canonical_care_setting(text: str) -> str | None:
     for canonical, values in aliases:
         if any(re.search(rf"\b{re.escape(value)}\b", normalized) for value in values):
             return canonical
+    if include_general_care and any(
+        re.search(rf"\b{re.escape(value)}\b", normalized)
+        for value in (
+            "general check-up",
+            "general check up",
+            "routine check-up",
+            "routine check up",
+            "general consultation",
+        )
+    ):
+        return "doctor"
     if any(term in normalized for term in GENERIC_PROVIDER_LOOKUP_TERMS):
         return "clinic"
     return None
