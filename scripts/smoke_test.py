@@ -17,7 +17,7 @@ import httpx
 import websockets
 from pydantic import ValidationError
 
-from libs.ai.conversation_intelligence import detect_intent
+from libs.ai.conversation_intelligence import detect_dialogue_act, detect_intent
 from libs.ai.llm import CompletionResult
 from libs.ai.config import LLMConfig
 from libs.ai.proposal_adapter import (
@@ -40,6 +40,7 @@ from libs.conversation.domain import (
     CaptureSlotCommand,
     AvailabilityResultData,
     AvailabilitySlotRecord,
+    ConversationContextUpdatedEvent,
     ConversationSession,
     ConversationState as DomainConversationState,
     DomainInvariantError,
@@ -637,6 +638,45 @@ def test_canonical_conversation_engine(results: Results) -> None:
         results.ok("canonical conversation engine")
     except Exception as exc:
         results.fail("canonical conversation engine", str(exc))
+
+
+def test_dialogue_context_contract(results: Results) -> None:
+    try:
+        state = DomainConversationState(session_id="dialogue-context-smoke")
+        event = ConversationContextUpdatedEvent(
+            aggregate_id=state.session_id,
+            aggregate_version=1,
+            correlation_id="dialogue-context-correlation",
+            active_goal="appointment_request",
+            user_intent="appointment_request",
+            dialogue_act="request_information",
+            assistant_action="collect_slot",
+            assistant_question="What city should I search?",
+            expected_slot="location",
+            unresolved_points=["location"],
+        )
+        updated = reduce_state(state, event)
+        if (
+            updated.dialogue_context.expected_slot != "location"
+            or updated.dialogue_context.last_assistant_action != "collect_slot"
+            or updated.dialogue_context.last_assistant_question != "What city should I search?"
+        ):
+            results.fail("dialogue context contract", f"context was not projected: {updated.dialogue_context}")
+            return
+
+        cases = (
+            ("Cedar Crest sounds good", DialogueAct.CONFIRM),
+            ("No, I meant the other area", DialogueAct.CORRECT),
+            ("Can you tell me more about it?", DialogueAct.REQUEST_INFORMATION),
+            ("Somewhere else nearby", DialogueAct.REFINE),
+        )
+        for text, expected in cases:
+            if detect_dialogue_act(text, expected_slot="provider_id", has_options=True) != expected:
+                results.fail("dialogue context contract", f"wrong act for {text!r}")
+                return
+        results.ok("dialogue context contract")
+    except Exception as exc:
+        results.fail("dialogue context contract", str(exc))
 
 
 def test_practice_profile_slice(results: Results) -> None:
@@ -1685,6 +1725,79 @@ def test_provider_search_reliability(results: Results) -> None:
             results.fail("provider search reliability", f"ordinary conversation was trapped: {resumed.reply}")
             return
 
+        class ContextRecoverySource:
+            def propose(self, user_text, state, recent_messages, correlation_id):
+                normalized = user_text.lower()
+                if "general check-up" in normalized:
+                    proposal = ConversationProposal(
+                        session_id=state.session_id,
+                        based_on_state_version=state.state_version,
+                        correlation_id=correlation_id,
+                        intent=IntentName.APPOINTMENT_REQUEST,
+                        dialogue_act=DialogueAct.INFORM,
+                        confidence_band=ProposalConfidenceBand.HIGH,
+                        slots=[
+                            ProposedSlot(
+                                name="appointment_reason",
+                                value="general check-up",
+                                source="user_explicit",
+                                confidence=1,
+                            )
+                        ],
+                        tool_selection=ToolSelectionProposal(operation=OperationName.SEARCH_PROVIDERS),
+                    )
+                elif "second option" in normalized:
+                    proposal = ConversationProposal(
+                        session_id=state.session_id,
+                        based_on_state_version=state.state_version,
+                        correlation_id=correlation_id,
+                        intent=IntentName.GENERAL_CONVERSATION,
+                        dialogue_act=DialogueAct.REQUEST_INFORMATION,
+                        confidence_band=ProposalConfidenceBand.HIGH,
+                        slots=[
+                            ProposedSlot(
+                                name="appointment_reason",
+                                value="second option",
+                                source="user_explicit",
+                                confidence=1,
+                            )
+                        ],
+                    )
+                else:
+                    proposal = ConversationProposal(
+                        session_id=state.session_id,
+                        based_on_state_version=state.state_version,
+                        correlation_id=correlation_id,
+                        intent=IntentName.APPOINTMENT_REQUEST,
+                        dialogue_act=DialogueAct.INFORM,
+                        confidence_band=ProposalConfidenceBand.HIGH,
+                        requested_task=TaskName.APPOINTMENT_REQUEST,
+                        slots=[
+                            ProposedSlot(name="care_setting", value="clinic", source="user_explicit", confidence=1),
+                            ProposedSlot(name="location", value="Toronto", source="user_explicit", confidence=1),
+                        ],
+                    )
+                return ProposalCompletion(proposal=proposal, model="fake", provider="fake")
+
+        context_engine = CanonicalConversationEngine(ContextRecoverySource(), AlwaysFailProviderDirectory())
+        context_engine.handle_turn("provider-context", "I need a clinic appointment in Toronto")
+        failed = context_engine.handle_turn("provider-context", "It is for a general check-up")
+        option_request = context_engine.handle_turn(
+            "provider-context",
+            "Can you tell me more about the second option?",
+        )
+        option_state = option_request.state["structured_state"]
+        if (
+            "directory" not in failed.reply.lower()
+            or option_request.reply == failed.reply
+            or "general check-up" not in option_state.get("appointment_reason", "").lower()
+        ):
+            results.fail(
+                "provider search reliability",
+                f"provider failure context was not preserved: failed={failed.reply} option={option_request.reply} state={option_state}",
+            )
+            return
+
         directory = ProviderDirectory()
         directory._geocode = lambda location, deadline=None: (6.5, 3.4, location)
         directory._search_openstreetmap = lambda *args: (_ for _ in ()).throw(
@@ -2502,6 +2615,7 @@ def _run_contract_tests(results: Results) -> None:
     test_llm_retry_resilience(results)
     test_orchestration_pipeline(results)
     test_canonical_conversation_engine(results)
+    test_dialogue_context_contract(results)
     test_practice_profile_slice(results)
     test_mock_scheduling_slice(results)
     test_scheduling_configuration(results)

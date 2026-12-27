@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 
 from libs.ai.config import LLMConfig, load_llm_config, resolve_api_key_env_name
-from libs.ai.conversation_intelligence import detect_intent
+from libs.ai.conversation_intelligence import detect_dialogue_act, detect_intent
 from libs.conversation.domain import ConversationState, TaskName
 from libs.conversation.proposals import (
     ConversationProposal,
@@ -105,6 +105,8 @@ def build_proposal_messages(
     context = (
         f"Current state JSON: {state_payload}\n"
         f"Recent conversation JSON: {history_payload}\n"
+        f"Last assistant question: {state.dialogue_context.last_assistant_question}\n"
+        f"Expected answer slot: {state.dialogue_context.expected_slot}\n"
         f"Correlation ID: {correlation_id}\n"
         f"User turn: {user_text.strip()}"
     )
@@ -286,7 +288,13 @@ def _stub_payload(user_text: str, state: ConversationState, correlation_id: str)
         intent = IntentName(detected.name)
     except ValueError:
         pass
-    dialogue_act = DialogueAct.REQUEST_INFORMATION if requested_task != TaskName.NONE else DialogueAct.INFORM
+    dialogue_act = detect_dialogue_act(
+        user_text,
+        expected_slot=state.dialogue_context.expected_slot,
+        has_options=bool(state.provider_options),
+    )
+    if requested_task != TaskName.NONE and dialogue_act == DialogueAct.INFORM:
+        dialogue_act = DialogueAct.REQUEST_INFORMATION
     return {
         "session_id": state.session_id,
         "based_on_state_version": state.state_version,

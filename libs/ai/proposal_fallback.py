@@ -2,7 +2,7 @@
 
 import re
 
-from libs.ai.conversation_intelligence import canonical_care_setting, detect_intent
+from libs.ai.conversation_intelligence import canonical_care_setting, detect_dialogue_act, detect_intent
 from libs.conversation.contracts import DialogueAct, IntentName
 from libs.conversation.domain import (
     AvailabilityResultData,
@@ -55,7 +55,13 @@ def build_recovery_proposal(
         )
     requested_task = _requested_task(state, detected.name)
     slots = _extract_explicit_slots(user_text, state, requested_task)
-    dialogue_act = DialogueAct.INFORM if slots else DialogueAct.REQUEST_INFORMATION
+    dialogue_act = detect_dialogue_act(
+        user_text,
+        expected_slot=state.dialogue_context.expected_slot,
+        has_options=bool(state.provider_options),
+    )
+    if slots and dialogue_act == DialogueAct.INFORM:
+        dialogue_act = DialogueAct.ANSWER if state.dialogue_context.expected_slot else DialogueAct.INFORM
     return ConversationProposal(
         session_id=state.session_id,
         based_on_state_version=state.state_version,
@@ -105,6 +111,8 @@ def _extract_explicit_slots(
     value = (
         _resolve_availability_slot(user_text, state.last_operation_result)
         if expected == "preferred_time"
+        else _extract_location_value(user_text)
+        if expected == "location"
         else _extract_value(user_text, expected)
     )
     if not value:
@@ -117,6 +125,34 @@ def _extract_explicit_slots(
             confidence=0.9,
         )
     ]
+
+
+def _extract_location_value(user_text: str) -> str | None:
+    """Prefer location-shaped language over treating a full answer as a location."""
+
+    location_slots = _extract_provider_lookup_slots(user_text)
+    location = next((slot.value for slot in location_slots if slot.name == "location"), None)
+    return location or _extract_value(user_text, "location")
+
+
+def is_generic_location_value(value: str) -> bool:
+    """Reject care-setting nouns that were mistaken for a place."""
+
+    normalized = " ".join(value.lower().strip(" .,!?;:").split())
+    return normalized in {
+        "clinic",
+        "a clinic",
+        "the clinic",
+        "hospital",
+        "a hospital",
+        "the hospital",
+        "doctor",
+        "a doctor",
+        "the doctor",
+        "provider",
+        "a provider",
+        "the provider",
+    }
 
 
 def _resolve_availability_slot(
@@ -166,7 +202,10 @@ def _extract_provider_lookup_slots(
             re.IGNORECASE,
         )
     location = location_match.group("location").strip(" ,") if location_match else None
-    if location and location.lower() in {"me", "here", "there"}:
+    if location and (
+        location.lower() in {"me", "here", "there"}
+        or is_generic_location_value(location)
+    ):
         location = None
     slots: list[ProposedSlot] = []
     if care_setting:
@@ -237,7 +276,71 @@ def _extract_value(text: str, slot_name: str) -> str | None:
         ):
             return stripped
         return None
+    if slot_name == "appointment_reason" and _is_non_substantive_reason(stripped):
+        return None
     return stripped
+
+
+def is_non_substantive_appointment_reason(value: str) -> bool:
+    """Reject uncertainty/location-only answers as an appointment reason."""
+
+    normalized = " ".join(value.lower().split())
+    uncertainty = any(
+        phrase in normalized
+        for phrase in (
+            "don't know",
+            "do not know",
+            "not sure",
+            "no idea",
+            "somewhere nearby",
+            "anywhere nearby",
+            "just somewhere",
+            "whatever is nearby",
+        )
+    )
+    reason_signal = any(
+        phrase in normalized
+        for phrase in (
+            "check-up",
+            "checkup",
+            "appointment",
+            "consult",
+            "symptom",
+            "pain",
+            "problem",
+            "concern",
+            "follow-up",
+            "follow up",
+            "screening",
+            "test",
+            "vaccin",
+            "injur",
+            "prescription",
+            "refill",
+        )
+    )
+    location_only = any(
+        phrase in normalized
+        for phrase in (
+            "i'm in ",
+            "i am in ",
+            "live in ",
+            "located in ",
+            "based in ",
+            "stay in ",
+            "around ",
+            "near ",
+            "close to ",
+            "at a clinic",
+            "at the clinic",
+            "at a hospital",
+            "at the hospital",
+        )
+    )
+    return (uncertainty or location_only) and not reason_signal
+
+
+_is_non_substantive_reason = is_non_substantive_appointment_reason
 
 
 def _select_provider(user_text: str, state: ConversationState) -> list[ProposedSlot]:
@@ -354,6 +457,11 @@ def _extract_corrections(
 
 def _infer_correction_target(value: str, state: ConversationState) -> str | None:
     normalized = value.lower()
+    if re.fullmatch(
+        r"(?:the\s+)?(?:first|second|third|fourth|fifth|one|two|three|four|five|[1-5])(?:\s+one)?",
+        normalized.strip(),
+    ):
+        return None
     provider_terms = ("clinic", "hospital", "doctor", "dentist", "pharmacy", "vet", "veterinary")
     if any(term in normalized for term in provider_terms) and "care_setting" in state.slots:
         return "care_setting"

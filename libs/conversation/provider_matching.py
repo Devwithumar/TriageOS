@@ -72,6 +72,31 @@ def is_provider_details_request(user_text: str) -> bool:
     )
 
 
+def is_provider_option_reference(user_text: str) -> bool:
+    """Return whether a turn refers to an option that must exist in directory results."""
+
+    normalized = " ".join(user_text.lower().split())
+    if _ordinal_index(normalized) is not None:
+        return True
+    return bool(
+        re.search(
+            r"\b(?:option|choice|provider|clinic|hospital|doctor)\b",
+            normalized,
+        )
+    ) and any(
+        phrase in normalized
+        for phrase in (
+            "which one",
+            "tell me more",
+            "more about",
+            "details",
+            "use ",
+            "go with",
+            "select",
+        )
+    )
+
+
 def is_provider_retry_request(user_text: str) -> bool:
     normalized = " ".join(user_text.lower().split())
     return any(

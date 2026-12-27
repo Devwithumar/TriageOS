@@ -20,6 +20,7 @@ from libs.conversation.proposals import ConversationProposal
 from libs.conversation.orchestrator import OrchestrationResult
 from libs.conversation.provider_matching import (
     is_provider_details_request,
+    is_provider_option_reference,
     resolve_provider_reference,
 )
 from services.conversation.app.practice_profile import practice_profile_topic
@@ -30,6 +31,9 @@ class ResponseDecision:
     text: str
     provider: str
     reason: str
+    next_action: str = "continue_conversation"
+    expected_slot: str | None = None
+    question: str | None = None
 
 
 _SLOT_PROMPTS = {
@@ -83,6 +87,30 @@ _UNSAFE_DRAFT_TERMS = (
 
 def build_response(result: OrchestrationResult) -> ResponseDecision:
     if result.error:
+        state = result.session.state
+        expected_slot = state.dialogue_context.expected_slot
+        if expected_slot and state.active_task != TaskName.NONE:
+            prompt = _missing_slot_prompt(state, expected_slot)
+            return ResponseDecision(
+                text=f"I didn’t catch that detail. {prompt}",
+                provider="policy",
+                reason="context-aware repair",
+                next_action="repair",
+                expected_slot=expected_slot,
+                question=prompt,
+            )
+        if state.provider_options:
+            return ResponseDecision(
+                text=(
+                    "I couldn’t match that to one of the provider options. "
+                    "You can say the provider’s name or number, or ask for its details."
+                ),
+                provider="policy",
+                reason="provider selection repair",
+                next_action="repair",
+                expected_slot="provider_id",
+                question="Which provider would you like to use?",
+            )
         return ResponseDecision(
             text="I couldn’t safely apply that message. Could you say it another way?",
             provider="policy",
@@ -363,16 +391,46 @@ def _provider_failure_response(result: OrchestrationResult) -> ResponseDecision 
     operation_result = state.last_operation_result
     if not isinstance(operation_result, ProviderSearchResultData) or not operation_result.error:
         return None
-    if (
-        result.proposal is None
-        or result.proposal.tool_selection is None
-        or result.proposal.tool_selection.operation != OperationName.SEARCH_PROVIDERS
-    ):
-        return None
     if any(isinstance(event, OperationSucceededEvent) for event in result.events):
+        return None
+    if state.active_task not in {TaskName.APPOINTMENT_REQUEST, TaskName.PROVIDER_LOOKUP}:
+        return None
+    if (
+        result.proposal is not None
+        and result.proposal.tool_selection is None
+        and result.proposal.intent
+        not in {
+            IntentName.PROVIDER_LOOKUP,
+            IntentName.APPOINTMENT_REQUEST,
+            IntentName.CORRECTION,
+        }
+        and not is_provider_option_reference(result.turn_event.text)
+    ):
         return None
     if state.provider_options:
         return None
+    if is_provider_option_reference(result.turn_event.text):
+        return ResponseDecision(
+            text=(
+                "I don’t have a verified provider option to describe or select because the directory "
+                "search did not return options. You can say ‘try again’ or give me a different location."
+            ),
+            provider="provider_directory",
+            reason="provider option unavailable after directory failure",
+            next_action="retry_or_refine_search",
+            question="Would you like to try again or give me a different location?",
+        )
+    if state.dialogue_context.last_assistant_action == "retry_or_refine_search":
+        return ResponseDecision(
+            text=(
+                "I still don’t have a verified provider result to describe or select. "
+                "You can say ‘try again’ or give me a different location."
+            ),
+            provider="provider_directory",
+            reason="provider directory failure remains active",
+            next_action="retry_or_refine_search",
+            question="Would you like to try again or give me a different location?",
+        )
     if operation_result.error_code == "location_not_found":
         text = (
             f"I couldn’t locate {operation_result.location} in the verified directory. "

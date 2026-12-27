@@ -119,6 +119,21 @@ class ConversationMemory(BaseModel):
     recent_message_ids: list[str] = Field(default_factory=list)
 
 
+class DialogueContext(BaseModel):
+    """Compact semantic memory used to interpret the next user turn."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    active_goal: str | None = None
+    last_user_intent: str | None = None
+    last_user_dialogue_act: str | None = None
+    last_assistant_action: str | None = None
+    last_assistant_question: str | None = None
+    expected_slot: str | None = None
+    repair_count: int = Field(default=0, ge=0)
+    unresolved_points: list[str] = Field(default_factory=list)
+
+
 class ProviderResultRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -250,6 +265,7 @@ class ConversationState(BaseModel):
     last_operation_result: OperationResultData | None = None
     pending_operation: PendingOperation | None = None
     last_event_id: str | None = None
+    dialogue_context: DialogueContext = Field(default_factory=DialogueContext)
 
     @model_validator(mode="after")
     def enforce_invariants(self) -> "ConversationState":
@@ -273,6 +289,18 @@ class TurnReceivedEvent(EventBase):
     event_type: Literal["conversation.turn.received"] = "conversation.turn.received"
     text: str = Field(min_length=1)
     channel: Channel
+
+
+class ConversationContextUpdatedEvent(EventBase):
+    event_type: Literal["conversation.context.updated"] = "conversation.context.updated"
+    active_goal: str | None = None
+    user_intent: str | None = None
+    dialogue_act: str | None = None
+    assistant_action: str = Field(min_length=1)
+    assistant_question: str | None = None
+    expected_slot: str | None = None
+    repair_count: int = Field(default=0, ge=0)
+    unresolved_points: list[str] = Field(default_factory=list)
 
 
 class WorkflowStartedEvent(EventBase):
@@ -456,6 +484,7 @@ DomainCommand = Annotated[
 DomainEvent = Annotated[
     Union[
         TurnReceivedEvent,
+        ConversationContextUpdatedEvent,
         WorkflowStartedEvent,
         SlotCapturedEvent,
         SlotCorrectedEvent,
@@ -512,6 +541,17 @@ def reduce_state(state: ConversationState, event: DomainEvent) -> ConversationSt
 
     if isinstance(event, TurnReceivedEvent):
         next_state.turn_count += 1
+    elif isinstance(event, ConversationContextUpdatedEvent):
+        next_state.dialogue_context = DialogueContext(
+            active_goal=event.active_goal,
+            last_user_intent=event.user_intent,
+            last_user_dialogue_act=event.dialogue_act,
+            last_assistant_action=event.assistant_action,
+            last_assistant_question=event.assistant_question,
+            expected_slot=event.expected_slot,
+            repair_count=event.repair_count,
+            unresolved_points=list(event.unresolved_points),
+        )
     elif isinstance(event, WorkflowStartedEvent):
         if next_state.workflow_state not in {
             WorkflowState.IDLE,

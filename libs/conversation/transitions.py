@@ -5,6 +5,7 @@ from typing import Any
 
 from libs.conversation.domain import (
     AppointmentRequestResultData,
+    ConversationContextUpdatedEvent,
     DomainInvariantError,
     StaleOperationResultError,
     OperationCancelledEvent,
@@ -62,6 +63,12 @@ TRANSITION_TABLE = (
         source_states=_ALL_STATES,
         target_state=None,
         guard="session accepts the turn",
+    ),
+    TransitionRule(
+        event_type="conversation.context.updated",
+        source_states=_ALL_STATES,
+        target_state=None,
+        guard="context records the validated turn outcome",
     ),
     TransitionRule(
         event_type="workflow.started",

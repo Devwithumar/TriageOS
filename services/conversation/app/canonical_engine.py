@@ -8,12 +8,17 @@ from typing import Any
 from libs.ai.config import load_llm_config
 from libs.ai.conversation_intelligence import canonical_care_setting, detect_intent
 from libs.ai.proposal_adapter import ProposalAdapter, ProposalAdapterError, ProposalCompletion
-from libs.ai.proposal_fallback import build_recovery_proposal
+from libs.ai.proposal_fallback import (
+    build_recovery_proposal,
+    is_generic_location_value,
+    is_non_substantive_appointment_reason,
+)
 from libs.conversation.domain import (
     AppointmentRequestResultData,
     AvailabilityResultData,
     Channel,
     CompleteOperationCommand,
+    ConversationContextUpdatedEvent,
     ConversationSession,
     ConversationState,
     OperationName,
@@ -40,6 +45,7 @@ from libs.conversation.proposals import ProposalConfidenceBand, ProposedSlot, To
 from libs.conversation.contracts import DialogueAct, IntentName
 from libs.conversation.provider_matching import (
     is_provider_details_request,
+    is_provider_option_reference,
     is_provider_retry_request,
     resolve_provider_reference,
 )
@@ -51,6 +57,13 @@ from services.conversation.app.scheduling import (
     build_scheduling_service,
 )
 from services.conversation.app.response_policy import ResponseDecision, build_response
+
+
+def _question_from_response(text: str) -> str | None:
+    """Keep the last explicit question available to the next turn interpreter."""
+
+    questions = [part.strip() for part in re.split(r"(?<=[?])\s+", text.strip()) if "?" in part]
+    return questions[-1] if questions else None
 
 
 @dataclass(frozen=True)
@@ -107,6 +120,7 @@ class CanonicalConversationEngine:
             result = self._execute_appointment_operation(result)
             result = self._execute_practice_profile_operation(result)
         decision = build_response(result)
+        result = self._record_dialogue_context(result, decision)
         self._messages.setdefault(session_id, []).extend(
             [
                 {"role": "user", "content": user_text.strip()},
@@ -117,6 +131,82 @@ class CanonicalConversationEngine:
             reply=decision.text,
             state=self._compact_state(result.session, self._messages[session_id]),
             usage=self._usage(result, decision, len(recent_messages)),
+        )
+
+    def _record_dialogue_context(
+        self,
+        result: OrchestrationResult,
+        decision: ResponseDecision,
+    ) -> OrchestrationResult:
+        state = result.session.state
+        reason = decision.reason
+        action = decision.next_action
+        expected_slot = decision.expected_slot
+        if action == "continue_conversation":
+            if reason == "proposal rejected or unavailable":
+                action = "repair"
+            elif reason == "provider selection required":
+                action = "select_provider"
+                expected_slot = expected_slot or "provider_id"
+            elif reason in {
+                "rendered verified provider search result",
+                "rendered verified provider details",
+            }:
+                action = "select_provider"
+                expected_slot = expected_slot or "provider_id"
+            elif reason == "provider selection acknowledged":
+                expected_slot = expected_slot or (
+                    "appointment_reason"
+                    if "appointment_reason" not in state.slots
+                    else "preferred_time"
+                )
+                action = "collect_slot"
+            elif reason in {
+                "rendered connected scheduler availability",
+                "rendered mock availability",
+            }:
+                action = "select_preferred_time"
+                expected_slot = expected_slot or "preferred_time"
+            elif reason.startswith("missing slot:"):
+                expected_slot = expected_slot or reason.removeprefix("missing slot:").strip()
+                action = f"collect_{expected_slot}"
+            elif "provider directory" in reason and "timeout" in reason:
+                action = "retry_or_refine_search"
+            elif "provider directory" in reason and any(
+                marker in reason for marker in ("failed", "unavailable", "not configured")
+            ):
+                action = "retry_or_refine_search"
+            elif "provider directory" in reason and "no matches" in reason:
+                action = "refine_search"
+            elif reason == "appointment request ready for confirmation":
+                action = "confirm_request"
+        question = decision.question or _question_from_response(decision.text)
+        repair_count = state.dialogue_context.repair_count + 1 if action == "repair" else 0
+        active_goal = state.active_task.value if state.active_task != TaskName.NONE else None
+        proposal = result.proposal
+        context_event = ConversationContextUpdatedEvent(
+            aggregate_id=state.session_id,
+            aggregate_version=state.state_version + 1,
+            correlation_id=result.turn_event.correlation_id,
+            causation_id=result.turn_event.event_id,
+            active_goal=active_goal,
+            user_intent=proposal.intent.value if proposal else None,
+            dialogue_act=proposal.dialogue_act.value if proposal else None,
+            assistant_action=action,
+            assistant_question=question,
+            expected_slot=expected_slot,
+            repair_count=repair_count,
+            unresolved_points=[expected_slot] if expected_slot else [],
+        )
+        committed = self.repository.commit_batch(
+            state.session_id,
+            state.state_version,
+            [context_event],
+        )
+        return replace(
+            result,
+            session=committed.session,
+            events=result.events + (context_event,),
         )
 
     def _lock_for_session(self, session_id: str) -> RLock:
@@ -415,14 +505,16 @@ class CanonicalConversationEngine:
             "provider_options": [option.model_dump(mode="json") for option in state.provider_options],
             "appointment_status": status,
             "workflow": "receptionist" if state.active_task != TaskName.NONE else "general",
-            "next_action": next_action,
+            "next_action": state.dialogue_context.last_assistant_action or next_action,
             "missing_fields": missing,
+            "dialogue_context": state.dialogue_context.model_dump(mode="json"),
         }
         return {
             "recent_messages": messages[-20:],
             "summary": "Canonical conversation state is active.",
             "structured_state": structured,
         }
+
 
     @staticmethod
     def _usage(
@@ -513,6 +605,27 @@ class _PolicyAwareProposalSource:
             )
             return ProposalCompletion(proposal=proposal, model="policy", provider="guardrail")
         if (
+            is_provider_option_reference(user_text)
+            and not state.provider_options
+            and state.active_task in {TaskName.APPOINTMENT_REQUEST, TaskName.PROVIDER_LOOKUP}
+            and (
+                (
+                    isinstance(state.last_operation_result, ProviderSearchResultData)
+                    and state.last_operation_result.error
+                )
+                or state.dialogue_context.last_assistant_action == "retry_or_refine_search"
+            )
+        ):
+            proposal = ConversationProposal(
+                session_id=state.session_id,
+                based_on_state_version=state.state_version,
+                correlation_id=correlation_id,
+                intent=IntentName.GENERAL_CONVERSATION,
+                dialogue_act=DialogueAct.REQUEST_INFORMATION,
+                confidence_band=ProposalConfidenceBand.HIGH,
+            )
+            return ProposalCompletion(proposal=proposal, model="policy", provider="provider_context_policy")
+        if (
             detected.name == "confirmation"
             and state.active_task == TaskName.APPOINTMENT_REQUEST
             and state.workflow_state == WorkflowState.REVIEWING_REQUEST
@@ -589,6 +702,36 @@ class _PolicyAwareProposalSource:
                 return ProposalCompletion(proposal=proposal, model="policy", provider="provider_policy")
         try:
             completion = self._adapter.propose(user_text, state, recent_messages, correlation_id)
+            if (
+                isinstance(state.last_operation_result, ProviderSearchResultData)
+                and state.last_operation_result.error
+                and not state.provider_options
+                and state.active_task in {TaskName.APPOINTMENT_REQUEST, TaskName.PROVIDER_LOOKUP}
+                and state.pending_operation is None
+            ):
+                recovery = build_recovery_proposal(user_text, state, correlation_id)
+                refinement_names = {
+                    slot.name
+                    for slot in recovery.slots
+                    if slot.name in {"care_setting", "location", "appointment_reason"}
+                }
+                if (
+                    not refinement_names
+                    and completion.proposal.tool_selection is not None
+                    and completion.proposal.tool_selection.operation == OperationName.SEARCH_PROVIDERS
+                ):
+                    completion = replace(
+                        completion,
+                        proposal=completion.proposal.model_copy(
+                            update={
+                                "intent": IntentName.GENERAL_CONVERSATION,
+                                "requested_task": TaskName.NONE,
+                                "tool_selection": None,
+                                "slots": [],
+                                "corrections": [],
+                            }
+                        ),
+                    )
             proposal = _remove_ungrounded_explicit_slots(user_text, state, completion.proposal)
             if detected.name == IntentName.PROVIDER_LOOKUP.value and state.active_task in {
                 TaskName.NONE,
@@ -602,6 +745,20 @@ class _PolicyAwareProposalSource:
                 )
             recovery = build_recovery_proposal(user_text, state, correlation_id)
             recovery_names = {slot.name for slot in recovery.slots}
+            expected_slot = state.dialogue_context.expected_slot
+            expected_slot_values = [
+                slot for slot in recovery.slots if slot.name == expected_slot
+            ]
+            if expected_slot_values:
+                proposal = proposal.model_copy(
+                    update={
+                        "slots": [
+                            slot for slot in proposal.slots if slot.name != expected_slot
+                        ]
+                        + expected_slot_values,
+                        "dialogue_act": DialogueAct.ANSWER,
+                    }
+                )
             if (
                 (
                     "care_setting" in recovery_names
@@ -657,8 +814,9 @@ class _PolicyAwareProposalSource:
                     )
             return replace(completion, proposal=proposal)
         except ProposalAdapterError:
+            recovery = build_recovery_proposal(user_text, state, correlation_id)
             return ProposalCompletion(
-                proposal=build_recovery_proposal(user_text, state, correlation_id),
+                proposal=_remove_ungrounded_explicit_slots(user_text, state, recovery),
                 model="local-recovery",
                 provider="local_recovery",
             )
@@ -677,7 +835,33 @@ def _remove_ungrounded_explicit_slots(
             grounded_slots.append(slot)
             continue
         if slot.name in {"care_setting", "location", "appointment_reason"}:
-            if " ".join(slot.value.lower().split()) == " ".join(user_text.lower().split()):
+            if (
+                " ".join(slot.value.lower().split()) == " ".join(user_text.lower().split())
+                and slot.name != state.dialogue_context.expected_slot
+            ):
+                changed = True
+                continue
+            if slot.name == "location" and is_generic_location_value(slot.value):
+                changed = True
+                continue
+            if (
+                slot.name == "appointment_reason"
+                and is_non_substantive_appointment_reason(slot.value)
+            ):
+                changed = True
+                continue
+            if (
+                slot.name == "appointment_reason"
+                and not state.provider_options
+                and (
+                    (
+                        isinstance(state.last_operation_result, ProviderSearchResultData)
+                        and state.last_operation_result.error
+                    )
+                    or state.dialogue_context.last_assistant_action == "retry_or_refine_search"
+                )
+                and is_provider_option_reference(user_text)
+            ):
                 changed = True
                 continue
         if slot.name in {"provider_id", "provider_name"} and state.workflow_state == WorkflowState.SELECTING_PROVIDER:

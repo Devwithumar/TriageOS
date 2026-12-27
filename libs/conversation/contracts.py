@@ -27,9 +27,13 @@ class IntentName(StrEnum):
 
 class DialogueAct(StrEnum):
     INFORM = "inform"
+    ANSWER = "answer"
     REQUEST_INFORMATION = "request_information"
     CONFIRM = "confirm"
     CORRECT = "correct"
+    REFINE = "refine"
+    DISAGREE = "disagree"
+    TOPIC_SHIFT = "topic_shift"
     CANCEL = "cancel"
     ACKNOWLEDGE = "acknowledge"
     ESCALATE = "escalate"

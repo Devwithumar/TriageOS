@@ -1,6 +1,8 @@
 from dataclasses import asdict, dataclass
 import re
 
+from libs.conversation.contracts import DialogueAct
+
 
 @dataclass(frozen=True)
 class ConversationIntent:
@@ -228,6 +230,36 @@ def detect_intent(text: str) -> ConversationIntent:
     if any(phrase in normalized for phrase in ("i feel", "i think", "i am", "i'm", "i want", "i like", "i need")):
         return ConversationIntent("sharing", 0.78, topic, True)
     return ConversationIntent("general_conversation", 0.65, topic, True)
+
+
+def detect_dialogue_act(
+    text: str,
+    *,
+    expected_slot: str | None = None,
+    has_options: bool = False,
+) -> DialogueAct:
+    """Classify how a turn functions in the exchange, not only its topic."""
+
+    normalized = " ".join(text.lower().split())
+    if not normalized:
+        return DialogueAct.REQUEST_INFORMATION
+    if any(phrase in normalized for phrase in ("never mind", "cancel", "forget it", "stop")):
+        return DialogueAct.CANCEL
+    if any(phrase in normalized for phrase in ("i meant", "i mean", "actually", "correct that", "that's not")):
+        return DialogueAct.CORRECT
+    if any(phrase in normalized for phrase in ("instead", "rather", "somewhere else", "different area", "another option")):
+        return DialogueAct.REFINE
+    if any(phrase in normalized for phrase in ("let's talk about", "lets talk about", "change the subject")):
+        return DialogueAct.TOPIC_SHIFT
+    if normalized.endswith("?") or normalized.startswith(("what ", "where ", "which ", "how ", "can ", "could ", "would ")):
+        return DialogueAct.REQUEST_INFORMATION
+    if any(phrase in normalized for phrase in ("yes", "yeah", "yep", "that works", "sounds good", "that's right", "correct")):
+        return DialogueAct.CONFIRM
+    if any(phrase in normalized for phrase in ("no", "not that", "that's wrong", "i don't want")):
+        return DialogueAct.DISAGREE
+    if expected_slot or has_options:
+        return DialogueAct.ANSWER
+    return DialogueAct.INFORM
 
 
 def _is_capability_question(normalized: str) -> bool:
