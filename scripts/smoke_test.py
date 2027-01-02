@@ -1568,6 +1568,16 @@ def test_provider_lookup_boundary(results: Results) -> None:
             ("I live around Nairobi and need a hospital.", "hospital", "Nairobi"),
             ("I wanna find a doc close by in Toronto.", "doctor", "Toronto"),
             ("I am round here in Greater London and need somewhere to get checked.", "clinic", "Greater London"),
+            (
+                "I'm in Toronto around Dundas Street, looking for a clinic for a general check-up.",
+                "clinic",
+                "Toronto around Dundas Street",
+            ),
+            (
+                "Find a hospital in Toronto, Dundas Street, and I need a check-up.",
+                "hospital",
+                "Toronto, Dundas Street",
+            ),
         )
         for index, (text, expected_care, expected_location) in enumerate(cases):
             proposal = build_recovery_proposal(

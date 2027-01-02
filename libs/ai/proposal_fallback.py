@@ -185,15 +185,27 @@ def _extract_provider_lookup_slots(
     care_setting = canonical_care_setting(user_text, include_general_care=include_general_care)
     if care_setting is None and "provider" in normalized:
         care_setting = "doctor"
-    conjunction = r"\s*(?:,\s*)?(?:and|but|so|plus)\s+(?:i|we|please|want|wanna|need|would|looking|trying|hoping|just)\b"
+    conjunction = (
+        r"\s*(?:,\s*)?(?:and|but|so|plus)\s+"
+        r"(?:i|we|please|want|wanna|need|would|looking|trying|hoping|just)\b"
+        r"|\s*,\s*(?:looking|want|wanna|need|would|trying|hoping|searching|somewhere)\b"
+        r"|\s+(?:looking|want|wanna|need|would like|trying|hoping|searching)\b"
+    )
     location_boundary = rf"(?={conjunction}|\s+(?:for|because|with)\b|[?.!;]|$)"
     location_match = re.search(
+        r"\b(?:my\s+)?location\s*(?:is|=)\s+(?P<location>[^?.!;]+?)"
+        + location_boundary,
+        user_text,
+        re.IGNORECASE,
+    )
+    if location_match is None:
+        location_match = re.search(
         r"\b(?:i\s+(?:am|'m)|we\s+(?:are|'re)|live|located|based|stay)\s+"
         r"(?:in|at|near)\s+(?P<location>[^?.!;]+?)"
         + location_boundary,
         user_text,
         re.IGNORECASE,
-    )
+        )
     if location_match is None:
         location_match = re.search(
             r"\b(?:near|in|around|at|close to)\s+(?P<location>[^?.!;]+?)"
